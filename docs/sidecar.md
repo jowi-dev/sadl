@@ -49,6 +49,8 @@ has answered.
   | `chat.message`                       | `{sessionID, messageID}`        | `{message, parts}`   |
   | `command.execute.before`             | `{command, sessionID, arguments}` | `{parts}`          |
   | `tool.execute.after`                 | `{tool, sessionID, callID, args}` | `{title, output, metadata}` |
+  | `experimental.session.compacting`    | `{sessionID}`                   | `{context: [string], prompt?}` |
+  | `experimental.compaction.autocontinue` | `{sessionID}`                 | `{enabled: true}`    |
 
   In `chat.message`, `message` is `{id, sessionID, role: "user"}` and
   `parts` holds the user's text as one `{id, sessionID, messageID, type:
@@ -60,6 +62,26 @@ has answered.
   `parts` holds the command's expanded template as one `{type: "text",
   text}` part. The text parts the hook leaves, joined with blank lines,
   become the turn's user message.
+
+  A compaction calls three hooks once it has messages to summarize,
+  whether a turn nears the context limit or a client asks for one:
+
+  1. `experimental.session.compacting` runs before the summary request.
+     sadld sends `context` empty and no `prompt`. The strings the hook
+     leaves in `context` are appended to the summary instructions, each
+     after a blank line. A `prompt` string replaces the instructions and
+     the context.
+  2. `chat.message` runs next, on a message that stands for the summary
+     request. Its `parts` holds one `{id, sessionID, messageID, type:
+     "compaction", auto}` part, `auto` being false for a manual
+     compaction. A plugin can check for that part to stay quiet while the
+     summary is written. Parts the hook adds are ignored.
+  3. `experimental.compaction.autocontinue` runs after the summary
+     succeeds. sadld ignores `enabled`: a turn always carries on after
+     compacting, and a manual compaction never starts a turn.
+
+  A failed summary skips the third hook and the `session.compacted`
+  event.
 
 A notification is not answered:
 
@@ -75,6 +97,7 @@ sadld sends these events:
 | `session.status`  | `{sessionID, status: {type: "busy" \| "idle"}}`    |
 | `session.idle`    | `{sessionID}`                                      |
 | `session.error`   | `{sessionID, error: {name, data: {message}}}`      |
+| `session.compacted` | `{sessionID}`, after a compaction succeeds       |
 | `session.deleted` | `{info: Session}`                                  |
 
 ## host → sadld

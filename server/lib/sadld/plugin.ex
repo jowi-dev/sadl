@@ -24,9 +24,23 @@ defmodule Sadld.Plugin do
     * `"tool.execute.after"` with `%{"tool", "sessionID", "callID", "args"}`
       and `%{"title", "output", "metadata"}` after each tool call. The
       `"output"` it leaves is what the model reads.
+    * `"experimental.session.compacting"` with `%{"sessionID"}` and
+      `%{"context" => [String.t()]}` before a compaction's summary
+      request. The strings in `"context"` are appended to the summary
+      prompt. A `"prompt"` string, if a plugin sets one, replaces the
+      summary instructions and the context.
+    * `"chat.message"` again, right after that, on a message whose one
+      part has `"type" => "compaction"` and `"auto"` (false for a manual
+      compaction). It stands for the summary request, so a plugin can tell
+      it apart from a user's message. Parts added to it are ignored.
+    * `"experimental.compaction.autocontinue"` with `%{"sessionID"}` and
+      `%{"enabled" => true}` after a compaction succeeds. The output is
+      ignored: a turn always carries on after compacting, and a manual
+      compaction never starts one.
 
   and sends the events `session.created`, `session.status`, `session.idle`,
-  `session.error` and `session.deleted` described in `docs/sidecar.md`.
+  `session.error`, `session.compacted` and `session.deleted` described in
+  `docs/sidecar.md`.
   """
 
   @type t :: {module(), ref()}

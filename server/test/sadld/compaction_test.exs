@@ -86,7 +86,7 @@ defmodule Sadld.CompactionTest do
     end
   end
 
-  describe "summarize/3" do
+  describe "summarize/4" do
     test "asks the provider for a summary of the serialized conversation, without tools" do
       test_pid = self()
 
@@ -127,6 +127,42 @@ defmodule Sadld.CompactionTest do
       respond = fn _messages -> {:error, :boom} end
       assert Compaction.summarize([user(1)], nil, provider(respond)) == {:error, :boom}
     end
+
+    test "appends extra context after the instructions" do
+      test_pid = self()
+
+      respond = fn [%{content: prompt}] ->
+        send(test_pid, {:prompt, prompt})
+        {:ok, %{text: "s", tool_calls: [], usage: @usage}}
+      end
+
+      opts = [context: ["Recall memories after this.", "Keep the ticket number."]]
+      assert {:ok, "s", _usage} = Compaction.summarize([user(1)], nil, provider(respond), opts)
+
+      assert_receive {:prompt, prompt}
+
+      assert prompt =~
+               ~r/## Critical Context.*\n\nRecall memories after this\.\n\nKeep the ticket number\.$/s
+    end
+
+    test "a prompt replaces the instructions and any extra context" do
+      test_pid = self()
+
+      respond = fn [%{content: prompt}] ->
+        send(test_pid, {:prompt, prompt})
+        {:ok, %{text: "s", tool_calls: [], usage: @usage}}
+      end
+
+      messages = [%{role: :user, content: "fix it"}]
+      opts = [prompt: "Summarize in one line.", context: ["ignored"]]
+      assert {:ok, "s", _usage} = Compaction.summarize(messages, nil, provider(respond), opts)
+
+      assert_receive {:prompt, prompt}
+      assert prompt =~ "fix it"
+      assert String.ends_with?(prompt, "</conversation>\n\nSummarize in one line.")
+      refute prompt =~ "## Goal"
+      refute prompt =~ "ignored"
+    end
   end
 
   describe "compact/4" do
@@ -164,6 +200,33 @@ defmodule Sadld.CompactionTest do
       respond = fn _messages -> flunk("summarized") end
       messages = [user(50), assistant(50)]
       assert Compaction.compact(messages, nil, provider(respond), @opts) == :noop
+    end
+
+    test "asks :before_summary for summarize options once there is something to summarize" do
+      test_pid = self()
+
+      respond = fn [%{content: prompt}] ->
+        send(test_pid, {:prompt, prompt})
+        {:ok, %{text: "s", tool_calls: [], usage: @usage}}
+      end
+
+      before = fn ->
+        send(test_pid, :before_summary)
+        [context: ["from a plugin"]]
+      end
+
+      opts = [before_summary: before] ++ @opts
+      messages = [user(5), assistant(5), user(50), assistant(50)]
+
+      assert {:ok, _compaction, _usage} =
+               Compaction.compact(messages, nil, provider(respond), opts)
+
+      assert_receive :before_summary
+      assert_receive {:prompt, prompt}
+      assert prompt =~ "from a plugin"
+
+      assert Compaction.compact([user(50), assistant(50)], nil, provider(respond), opts) == :noop
+      refute_received :before_summary
     end
 
     test "with force: true summarizes everything when the tail would keep it all" do

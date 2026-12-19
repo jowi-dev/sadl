@@ -1,0 +1,1 @@
+{"jsonrpc": "2.0", "id": 5, "method": "hook", "params": {"name": "chat.message", "input": {"sessionID": "s_1", "messageID": "t_2_compaction"}, "output": {"message": {"id": "t_2_compaction", "sessionID": "s_1", "role": "user"}, "parts": [{"id": "t_2_compaction_0", "sessionID": "s_1", "messageID": "t_2_compaction", "type": "compaction", "auto": true}]}}}

@@ -1,0 +1,1 @@
+{"jsonrpc": "2.0", "id": 6, "method": "hook", "params": {"name": "experimental.compaction.autocontinue", "input": {"sessionID": "s_1"}, "output": {"enabled": true}}}

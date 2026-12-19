@@ -156,9 +156,15 @@ defmodule Sadld.Compaction do
   session's `provider`. Returns the new compaction and the usage of the
   summary request, or `:noop` when there is nothing to summarize.
 
-  Takes the module options plus `force: true`, which summarizes every
-  message when keeping `:keep_recent_tokens` would leave nothing to
-  summarize, as a manual `/compact` does.
+  Takes the module options plus:
+
+    * `force: true` - summarizes every message when keeping
+      `:keep_recent_tokens` would leave nothing to summarize, as a manual
+      `/compact` does
+    * `:before_summary` - a function called once there is something to
+      summarize, just before the summary request. It returns the options
+      for `summarize/4`. A session uses it to run its plugins' compaction
+      hook only for a compaction that happens.
   """
   @spec compact([Provider.message()], t() | nil, {module(), keyword()}, keyword()) ::
           {:ok, t(), Provider.usage()} | :noop | {:error, term()}
@@ -173,9 +179,10 @@ defmodule Sadld.Compaction do
 
     if cut do
       to_summarize = messages |> Enum.slice(from, cut - from)
+      summarize_opts = Keyword.get(opts, :before_summary, fn -> [] end).()
 
       with {:ok, summary, usage} <-
-             summarize(to_summarize, previous && previous.summary, provider) do
+             summarize(to_summarize, previous && previous.summary, provider, summarize_opts) do
         {:ok, %{summary: summary, first_kept: cut}, usage}
       end
     else
@@ -187,26 +194,35 @@ defmodule Sadld.Compaction do
   Asks `provider` to summarize `messages`, folding in `previous_summary`
   when given. The conversation is sent as text in one user message, with
   no tools offered, so the model writes a summary rather than carrying on.
+
+  The request after the conversation is sadld's summary instructions. A
+  plugin's compaction hook can change it with these options:
+
+    * `:context` - strings appended after the instructions, each separated
+      by a blank line
+    * `:prompt` - text that replaces the instructions, including any
+      `:context`, as opencode's `experimental.session.compacting` hook
+      does with its `prompt`
   """
-  @spec summarize([Provider.message()], String.t() | nil, {module(), keyword()}) ::
+  @spec summarize([Provider.message()], String.t() | nil, {module(), keyword()}, keyword()) ::
           {:ok, String.t(), Provider.usage()} | {:error, term()}
-  def summarize(messages, previous_summary, {provider, provider_opts}) do
-    opts =
+  def summarize(messages, previous_summary, {provider, provider_opts}, opts \\ []) do
+    chat_opts =
       Keyword.merge(provider_opts,
         system: @system_prompt,
         tools: [],
         on_text: fn _text -> :ok end
       )
 
-    prompt = [%{role: :user, content: prompt(messages, previous_summary)}]
+    prompt = [%{role: :user, content: prompt(messages, previous_summary, opts)}]
 
-    case provider.chat(prompt, opts) do
+    case provider.chat(prompt, chat_opts) do
       {:ok, %{text: text, usage: usage}} -> {:ok, String.trim(text), usage}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp prompt(messages, previous_summary) do
+  defp prompt(messages, previous_summary, opts) do
     previous =
       if previous_summary,
         do: "<previous-summary>\n#{previous_summary}\n</previous-summary>\n\n",
@@ -214,12 +230,25 @@ defmodule Sadld.Compaction do
 
     conversation = Enum.map_join(messages, "\n\n", &serialize/1)
 
-    update =
-      if previous_summary,
-        do: "Update the previous summary with the new conversation. ",
-        else: ""
+    previous <>
+      "<conversation>\n#{conversation}\n</conversation>\n\n" <>
+      request(previous_summary, opts)
+  end
 
-    previous <> "<conversation>\n#{conversation}\n</conversation>\n\n" <> update <> @instructions
+  # What the summary request asks for, after the conversation.
+  defp request(previous_summary, opts) do
+    case opts[:prompt] do
+      nil ->
+        update =
+          if previous_summary,
+            do: "Update the previous summary with the new conversation. ",
+            else: ""
+
+        Enum.join([update <> String.trim_trailing(@instructions) | opts[:context] || []], "\n\n")
+
+      prompt ->
+        prompt
+    end
   end
 
   defp serialize(%{role: :user, content: content}), do: "[User]: " <> content

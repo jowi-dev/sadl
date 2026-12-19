@@ -52,9 +52,11 @@ defmodule Sadld.Session do
   them before each model call, a slash command's expanded template before
   it becomes the prompt (`command/4`), the prompt when a turn starts (text
   they add follows it as user messages of its own), and each tool result
-  before the model reads it. They hear `session.created` when a new session
-  starts, `session.status` busy and idle around each turn, `session.idle`
-  after it, `session.error` when it fails and `session.deleted` when
+  before the model reads it. A compaction runs their compaction hooks
+  around its summary request (see `Sadld.Plugin`). They hear
+  `session.created` when a new session starts, `session.status` busy and
+  idle around each turn, `session.idle` after it, `session.error` when it
+  fails, `session.compacted` after a compaction and `session.deleted` when
   `delete/1` removes it.
 
   A top-level session also offers the model `Sadld.Subagent`'s `task` tool,

@@ -223,6 +223,131 @@ defmodule Sadld.SessionPluginsTest do
     assert_receive {:event, "session.idle", %{"sessionID" => ^id}}
   end
 
+  describe "compaction" do
+    # Answers summary requests with `summary` and everything else with "ok",
+    # reporting a context near the window of the automatic-compaction test.
+    # Tells the test what each summary request held.
+    defp summarizing(summary) do
+      test_pid = self()
+
+      fn messages, _on_text, opts ->
+        if opts[:system] =~ "summarization" do
+          send(test_pid, {:summarize, messages})
+          summary.()
+        else
+          {:ok, %{text: "ok", tool_calls: [], usage: %{input_tokens: 90, output_tokens: 5}}}
+        end
+      end
+    end
+
+    # Records every hook call, in order, and adds `context` to the
+    # compaction prompt.
+    defp compaction_hooks(context) do
+      test_pid = self()
+
+      fn
+        "experimental.session.compacting", input, output ->
+          send(test_pid, {:hook, "experimental.session.compacting", input, output})
+          %{output | "context" => output["context"] ++ [context]}
+
+        name, input, output ->
+          send(test_pid, {:hook, name, input, output})
+          output
+      end
+    end
+
+    defp hooks_received(acc \\ []) do
+      receive do
+        {:hook, name, input, output} -> hooks_received([{name, input, output} | acc])
+      after
+        0 -> Enum.reverse(acc)
+      end
+    end
+
+    test "compact runs the plugins' compaction hooks around the summary request" do
+      summary = fn -> {:ok, %{text: "S", tool_calls: [], usage: @usage}} end
+      plugin = [hook: compaction_hooks("Recall memories."), event: events_to(self())]
+      id = start_session(summarizing(summary), plugin)
+
+      {:ok, turn_id} = Session.send_message(id, "first")
+      await_turn(turn_id)
+      _turn_hooks = hooks_received()
+
+      {:ok, turn_id} = Session.compact(id)
+      assert await_turn(turn_id) == "completed"
+
+      assert [
+               {"experimental.session.compacting", %{"sessionID" => ^id},
+                %{"context" => []} = compacting_output},
+               {"chat.message", %{"sessionID" => ^id, "messageID" => message_id}, message},
+               {"experimental.compaction.autocontinue", %{"sessionID" => ^id},
+                %{"enabled" => true}}
+             ] = hooks_received()
+
+      refute Map.has_key?(compacting_output, "prompt")
+      assert message["message"] == %{"id" => message_id, "sessionID" => id, "role" => "user"}
+
+      assert [%{"type" => "compaction", "auto" => false, "messageID" => ^message_id}] =
+               message["parts"]
+
+      assert_received {:summarize, [%{content: prompt}]}
+      assert prompt =~ ~r/first.*Recall memories\.$/s
+
+      assert_receive {:event, "session.compacted", %{"sessionID" => ^id}}
+    end
+
+    test "a compaction during a turn marks its summary request as automatic" do
+      summary = fn -> {:ok, %{text: "S", tool_calls: [], usage: @usage}} end
+
+      {:ok, id} =
+        Session.start(
+          cwd: "/tmp/project",
+          model: "stub-model",
+          provider: {StubProvider, respond: summarizing(summary)},
+          tools: {StubTools, []},
+          plugins: [{StubPlugin, hook: compaction_hooks("ctx")}],
+          compaction: [context_window: 100, reserve_tokens: 20, keep_recent_tokens: 1]
+        )
+
+      :ok = SessionEvents.subscribe(id)
+      {:ok, turn_id} = Session.send_message(id, "first")
+      await_turn(turn_id)
+      {:ok, turn_id} = Session.send_message(id, "next")
+      await_turn(turn_id)
+
+      assert {"chat.message", _input, %{"parts" => [%{"type" => "compaction", "auto" => true}]}} =
+               Enum.find(hooks_received(), fn {name, _input, output} ->
+                 name == "chat.message" and
+                   match?(%{"parts" => [%{"type" => "compaction"}]}, output)
+               end)
+    end
+
+    test "a failed summary skips autocontinue and session.compacted" do
+      plugin = [hook: compaction_hooks("ctx"), event: events_to(self())]
+      id = start_session(summarizing(fn -> {:error, :boom} end), plugin)
+
+      {:ok, turn_id} = Session.send_message(id, "first")
+      await_turn(turn_id)
+      _turn_hooks = hooks_received()
+
+      {:ok, turn_id} = Session.compact(id)
+      assert await_turn(turn_id) == "error"
+
+      assert ["experimental.session.compacting", "chat.message"] =
+               Enum.map(hooks_received(), &elem(&1, 0))
+
+      refute_received {:event, "session.compacted", _properties}
+    end
+
+    test "compact with nothing to summarize calls no compaction hook" do
+      id = start_session(summarizing(fn -> flunk("summarized") end), hook: compaction_hooks("x"))
+
+      {:ok, turn_id} = Session.compact(id)
+      assert await_turn(turn_id) == "completed"
+      assert hooks_received() == []
+    end
+  end
+
   describe "send_message/3" do
     test "with :no_reply records the message without starting a turn" do
       id = start_session(fn _ -> flunk("no turn expected") end, [])

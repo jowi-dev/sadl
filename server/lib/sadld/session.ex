@@ -550,6 +550,7 @@ defmodule Sadld.Session do
   defp handle_turn_event({:compacted, compaction, usage}, state) do
     :ok = Store.add_compaction(state.id, compaction)
     notify(state, "turn.compacted", %{turn_id: state.turn.id, summary: compaction.summary})
+    Plugin.event(state.plugins, "session.compacted", %{"sessionID" => state.id})
     turn = %{state.turn | usage: add_usage(state.turn.usage, usage)}
     %{state | compaction: compaction, context_tokens: nil, turn: turn}
   end
@@ -721,19 +722,28 @@ defmodule Sadld.Session do
   # A `compact/1` turn: summarizes everything but the recent tail, or the
   # whole conversation when the tail is all there is.
   defp run_compact(ctx, env, report) do
-    with {:ok, _ctx} <- compact(ctx, env, report, [force: true] ++ env.compaction),
+    with {:ok, _ctx} <- compact(ctx, env, report, [force: true] ++ env.compaction, false),
          do: :completed
   end
 
   defp maybe_compact(ctx, env, report) do
     if Compaction.needed?(context_size(ctx, env), env.compaction),
-      do: compact(ctx, env, report, env.compaction),
+      do: compact(ctx, env, report, env.compaction, true),
       else: {:ok, ctx}
   end
 
-  defp compact(ctx, env, report, opts) do
+  # Compacts the context. `auto?` is false for a `compact/1` turn. Once
+  # there is something to summarize, the plugins' compaction hook adds to
+  # the summary prompt and the summary request is marked for their
+  # `chat.message`. After a summary, `experimental.compaction.autocontinue`
+  # runs. Its `enabled` is ignored: a turn carries on after compacting and
+  # a `compact/1` turn never does.
+  defp compact(ctx, env, report, opts, auto?) do
+    opts = Keyword.put(opts, :before_summary, fn -> compacting(env, auto?) end)
+
     case Compaction.compact(ctx.messages, ctx.compaction, env.provider, opts) do
       {:ok, compaction, usage} ->
+        autocontinue(env)
         report.({:compacted, compaction, usage})
         {:ok, %{ctx | compaction: compaction, context_tokens: nil}}
 
@@ -743,6 +753,42 @@ defmodule Sadld.Session do
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  # Runs `experimental.session.compacting`, then `chat.message` on a user
+  # message holding one `compaction` part, which stands for the summary
+  # request. Text parts plugins add to it are dropped: the summary request
+  # offers no tools and is not part of the conversation. Returns the
+  # options for `Compaction.summarize/4`.
+  defp compacting(%{plugins: []}, _auto?), do: []
+
+  defp compacting(%{id: id, turn_id: turn_id, plugins: plugins}, auto?) do
+    output =
+      Plugin.hook(plugins, "experimental.session.compacting", %{"sessionID" => id}, %{
+        "context" => []
+      })
+
+    message_id = turn_id <> "_compaction"
+    part = %{"id" => message_id <> "_0", "sessionID" => id, "messageID" => message_id}
+
+    Plugin.hook(plugins, "chat.message", %{"sessionID" => id, "messageID" => message_id}, %{
+      "message" => %{"id" => message_id, "sessionID" => id, "role" => "user"},
+      "parts" => [Map.merge(part, %{"type" => "compaction", "auto" => auto?})]
+    })
+
+    context = for text when is_binary(text) <- List.wrap(output["context"]), do: text
+    prompt = if is_binary(output["prompt"]), do: output["prompt"]
+    [context: context, prompt: prompt]
+  end
+
+  defp autocontinue(%{plugins: []}), do: :ok
+
+  defp autocontinue(%{id: id, plugins: plugins}) do
+    Plugin.hook(plugins, "experimental.compaction.autocontinue", %{"sessionID" => id}, %{
+      "enabled" => true
+    })
+
+    :ok
   end
 
   defp put_system(opts, nil), do: Keyword.delete(opts, :system)
